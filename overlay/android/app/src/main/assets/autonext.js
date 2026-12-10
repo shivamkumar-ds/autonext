@@ -5,6 +5,7 @@
   const IS_TOP = window === window.top;
   const DELAY_MS = 2500;          // wait after video ends before clicking Next
   const ARM_MS = 20000;           // after clicking Next, try to auto-play new video for this long
+  const VER = 'v4';
   const K_ON = 'spAutoNext.on';
   const ls = {
     get: (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } },
@@ -14,7 +15,19 @@
   let enabled = ls.get(K_ON) !== '0';
   let armedUntil = 0;
   let timer = null;
+  let missTimer = null;
   let panel, label;
+
+  // The document plus every open shadow root inside it.
+  function roots(doc) {
+    const out = [doc];
+    const walk = (root) => root.querySelectorAll('*').forEach((el) => {
+      if (el.shadowRoot) { out.push(el.shadowRoot); walk(el.shadowRoot); }
+    });
+    walk(doc);
+    return out;
+  }
+  const queryAll = (doc, sel) => roots(doc).flatMap((r) => [...r.querySelectorAll(sel)]);
 
   const visible = (el) => {
     const r = el.getBoundingClientRect();
@@ -35,11 +48,11 @@
   const BAD = /prev|previous|\bback\b|go.?back|arrow.?left|chevron.?left|angle.?left|caret.?left|navigate_before|arrow_back|rewind|replay|seek|\b10\s?s\b|\b5\s?s\b|skip.?ad/;
 
   function findNextByHeuristic(doc) {
-    const vids = [...doc.querySelectorAll('video')].filter(visible);
+    const vids = queryAll(doc, 'video').filter(visible);
     const vr = vids.length ? vids[0].getBoundingClientRect() : null;
     const vw = doc.defaultView.innerWidth;
     let best = null, bestScore = 0;
-    doc.querySelectorAll('button,a,[role=button],[onclick],[tabindex],.btn,i,span,svg,mat-icon,img,div,li').forEach((el) => {
+    queryAll(doc, 'button,a,[role=button],[onclick],[tabindex],.btn,i,span,svg,mat-icon,img,div,li').forEach((el) => {
       const r = el.getBoundingClientRect();
       if (r.width < 4 || r.height < 8 || r.width > 240 || r.height > 150) return;
       if (!visible(el) || isDisabled(el)) return;
@@ -61,13 +74,28 @@
     return bestScore >= 10 ? best : null;
   }
 
+  // Fallback: any visible element whose own text is exactly "Next".
+  function findByText(doc) {
+    let best = null, bestPos = -1;
+    for (const r of roots(doc)) {
+      for (const el of r.querySelectorAll('*')) {
+        if (![...el.childNodes].some((n) => n.nodeType === 3 && /^\s*next\s*$/i.test(n.nodeValue))) continue;
+        const t = el.closest('button,a,[role=button],[onclick]') || el;
+        if (!visible(t) || isDisabled(t)) continue;
+        const b = t.getBoundingClientRect();
+        const pos = b.top * 10 + b.left;
+        if (pos > bestPos) { best = t; bestPos = pos; }
+      }
+    }
+    return best;
+  }
+
   function findNext(doc) {
-    return findNextByHeuristic(doc);
+    return findNextByHeuristic(doc) || findByText(doc);
   }
 
   function questionOnScreen(doc) {
-    const q = [...doc.querySelectorAll('input[type=radio],input[type=checkbox],[role=dialog],[role=alertdialog],.modal.show,.modal.in,.cdk-overlay-pane,.swal2-popup,.mat-dialog-container')];
-    return q.some(visible);
+    return queryAll(doc, 'input[type=radio],input[type=checkbox],[role=dialog],[role=alertdialog],.modal.show,.modal.in,.cdk-overlay-pane,.swal2-popup,.mat-dialog-container').some(visible);
   }
 
   function status(t, bad) {
@@ -76,20 +104,29 @@
     panel.style.background = bad ? '#8a1c1c' : (enabled ? '#1b5e20' : '#444');
   }
 
+  function clickEl(el) {
+    const t = el.closest('button,a,[role=button]') || el;
+    try { t.scrollIntoView({ block: 'nearest' }); } catch (e) {}
+    t.click();
+    armedUntil = Date.now() + ARM_MS;
+  }
+  const tryHere = () => { const el = findNext(document); if (el) { clickEl(el); return true; } return false; };
+  const toFrames = (msg) => queryAll(document, 'iframe,frame').forEach((f) => { try { f.contentWindow.postMessage(msg, '*'); } catch (e) {} });
+
+  function debugInfo() {
+    const nextish = queryAll(document, '*').filter((e) => /next/i.test((e.textContent || '').slice(0, 60)) && e.children.length < 4).length;
+    return VER + ' vid:' + queryAll(document, 'video').length + ' frm:' + queryAll(document, 'iframe,frame').length + ' txt:' + nextish;
+  }
+
   function doNext() {
     timer = null;
     if (!enabled) return;
     if (questionOnScreen(document)) { status('AutoNext ON · waiting for your answer'); timer = setTimeout(doNext, 2000); return; }
-    const el = findNext(document);
-    if (el) {
-      armedUntil = Date.now() + ARM_MS;
-      const target = el.closest('button,a,[role=button]') || el;
-      target.scrollIntoView({ block: 'nearest' });
-      target.click();
-      status('AutoNext ON ✓');
-      return;
-    }
-    status('AutoNext: Next button not found', true);
+    if (tryHere()) { status('AutoNext ON ✓'); toFrames({ spAutoNext: 'arm' }); return; }
+    // Next may sit inside the player's frame: ask every frame to click it.
+    toFrames({ spAutoNext: 'click' });
+    clearTimeout(missTimer);
+    missTimer = setTimeout(() => status('AutoNext: Next not found [' + debugInfo() + ']', true), 2000);
   }
 
   function onEnded() {
@@ -114,7 +151,7 @@
   }
 
   function scan() {
-    document.querySelectorAll('video').forEach((v) => {
+    queryAll(document, 'video').forEach((v) => {
       hook(v);
       if (Date.now() < armedUntil && enabled && v.paused && v.currentTime < 1 && v.readyState >= 2 && !questionOnScreen(document)) {
         v.play().catch(() => { if (IS_TOP) status('Press play once (browser blocked autoplay)', true); });
@@ -138,7 +175,21 @@
 
 
   window.addEventListener('message', (e) => {
-    if (IS_TOP && e.data && e.data.spAutoNext === 'ended') onEnded();
+    const m = e.data && e.data.spAutoNext;
+    if (!m) return;
+    if (m === 'ended' && IS_TOP) onEnded();
+    else if (m === 'click') {
+      if (tryHere()) window.top.postMessage({ spAutoNext: 'clicked' }, '*');
+      else toFrames({ spAutoNext: 'click' });
+    } else if (m === 'clicked' && IS_TOP) {
+      clearTimeout(missTimer);
+      armedUntil = Date.now() + ARM_MS;
+      toFrames({ spAutoNext: 'arm' });
+      status('AutoNext ON ✓');
+    } else if (m === 'arm') {
+      armedUntil = Date.now() + ARM_MS;
+      toFrames({ spAutoNext: 'arm' });
+    }
   });
 
   setInterval(() => { buildPanel(); scan(); }, 1000);
