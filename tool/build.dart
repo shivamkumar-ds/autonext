@@ -91,8 +91,8 @@ void _patchGradle() {
   }
 
   s += isKts
-      ? '\ndependencies {\n    implementation("androidx.webkit:webkit:1.12.1")\n}\n'
-      : '\ndependencies {\n    implementation "androidx.webkit:webkit:1.12.1"\n}\n';
+      ? '\ndependencies {\n    implementation("androidx.webkit:webkit:1.12.1")\n    implementation("androidx.core:core:1.13.1")\n}\n'
+      : '\ndependencies {\n    implementation "androidx.webkit:webkit:1.12.1"\n    implementation "androidx.core:core:1.13.1"\n}\n';
 
   file.writeAsStringSync(s);
   _log('Patched ${file.path}');

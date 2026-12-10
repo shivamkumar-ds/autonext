@@ -15,6 +15,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.provider.Settings
 import android.view.Gravity
 import android.view.Menu
 import android.view.MenuItem
@@ -37,9 +38,11 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import android.window.OnBackInvokedDispatcher
+import androidx.core.content.FileProvider
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import org.json.JSONObject
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import kotlin.concurrent.thread
@@ -85,6 +88,7 @@ setInterval(save,5000);addEventListener('pagehide',save);document.addEventListen
     private var docStartScripts = false
     private var mobileUa = ""
     private var lastBack = 0L
+    private var pendingApk: File? = null
     private val prefs by lazy { getSharedPreferences("autonext", Context.MODE_PRIVATE) }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -419,6 +423,11 @@ setInterval(save,5000);addEventListener('pagehide',save);document.addEventListen
         super.onResume()
         if (home.visibility != View.VISIBLE) web.onResume()
         web.resumeTimers()
+        // Back from "Install unknown apps" settings → continue the update.
+        val apk = pendingApk
+        if (apk != null && apk.exists() && (Build.VERSION.SDK_INT < 26 || packageManager.canRequestPackageInstalls())) {
+            installApk(apk)
+        }
     }
 
     override fun onDestroy() {
@@ -536,8 +545,8 @@ setInterval(save,5000);addEventListener('pagehide',save);document.addEventListen
                 if (newer && apkUrl.isNotEmpty()) {
                     AlertDialog.Builder(this)
                         .setTitle("Update available")
-                        .setMessage("AutoNext $tag is ready.\n\n$notes\n\nTap Download, then open the file to install.")
-                        .setPositiveButton("Download") { _, _ -> openExternal(Uri.parse(apkUrl)) }
+                        .setMessage("AutoNext $tag is ready.\n\n$notes")
+                        .setPositiveButton("Update now") { _, _ -> startUpdate(apkUrl, tag) }
                         .setNegativeButton("Later", null)
                         .show()
                 } else if (manual) {
@@ -546,6 +555,113 @@ setInterval(save,5000);addEventListener('pagehide',save);document.addEventListen
             }
         } catch (e: Exception) {
             if (manual) runOnUiThread { toast("Couldn't check for updates: ${e.message}") }
+        }
+    }
+
+    /** Downloads the new APK inside the app (with progress), then opens Android's installer. */
+    private fun startUpdate(url: String, tag: String) {
+        val msg = TextView(this).apply {
+            text = "Downloading AutoNext $tag…"
+            setPadding(0, 0, 0, dp(12))
+        }
+        val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            isIndeterminate = true
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(20), dp(24), dp(8))
+            addView(msg)
+            addView(progress)
+        }
+        val dlg = AlertDialog.Builder(this).setTitle("Updating AutoNext").setView(box).setCancelable(false).show()
+
+        thread {
+            try {
+                val dir = File(cacheDir, "updates").apply {
+                    deleteRecursively()
+                    mkdirs()
+                }
+                val out = File(dir, "AutoNext-update.apk")
+                val conn = URL(url).openConnection() as HttpURLConnection
+                conn.instanceFollowRedirects = true
+                conn.connectTimeout = 15_000
+                conn.readTimeout = 30_000
+                conn.setRequestProperty("Accept", "application/octet-stream")
+                try {
+                    if (conn.responseCode !in 200..299) throw Exception("Server said ${conn.responseCode}")
+                    val total = conn.contentLengthLong
+                    var done = 0L
+                    var lastPct = -1
+                    conn.inputStream.use { input ->
+                        out.outputStream().use { output ->
+                            val buf = ByteArray(64 * 1024)
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                output.write(buf, 0, n)
+                                done += n
+                                val pct = if (total > 0) (done * 100 / total).toInt() else -1
+                                if (pct != lastPct && pct >= 0) {
+                                    lastPct = pct
+                                    runOnUiThread {
+                                        progress.isIndeterminate = false
+                                        progress.progress = pct
+                                        msg.text = "Downloading AutoNext $tag… $pct%"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+                runOnUiThread {
+                    dlg.dismiss()
+                    pendingApk = out
+                    installApk(out)
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    dlg.dismiss()
+                    AlertDialog.Builder(this)
+                        .setTitle("Update failed")
+                        .setMessage("${e.message}\n\nCheck your internet and try again.")
+                        .setPositiveButton("Retry") { _, _ -> startUpdate(url, tag) }
+                        .setNegativeButton("Later", null)
+                        .show()
+                }
+            }
+        }
+    }
+
+    /** Opens Android's installer. The first time, Android asks to allow installs from AutoNext. */
+    private fun installApk(f: File) {
+        if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
+            AlertDialog.Builder(this)
+                .setTitle("One-time permission")
+                .setMessage("Turn on \"Allow from this source\" for AutoNext, then come back. The update will continue by itself.")
+                .setPositiveButton("Open settings") { _, _ ->
+                    try {
+                        startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+                    } catch (e: Exception) {
+                        toast("Open Settings → Apps → AutoNext → Install unknown apps")
+                    }
+                }
+                .setNegativeButton("Later", null)
+                .show()
+            return
+        }
+        pendingApk = null
+        try {
+            val uri = FileProvider.getUriForFile(this, "$packageName.updates", f)
+            startActivity(
+                Intent(Intent.ACTION_VIEW)
+                    .setDataAndType(uri, "application/vnd.android.package-archive")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        } catch (e: Exception) {
+            toast("Couldn't open the installer: ${e.message}")
         }
     }
 
