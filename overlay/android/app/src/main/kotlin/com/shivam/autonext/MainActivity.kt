@@ -35,6 +35,7 @@ import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.PopupMenu
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
@@ -80,6 +81,7 @@ setInterval(save,5000);addEventListener('pagehide',save);document.addEventListen
     private lateinit var root: FrameLayout
     private lateinit var web: WebView
     private lateinit var bar: ProgressBar
+    private lateinit var topBar: View
     private lateinit var home: View
     private lateinit var homeStatus: TextView
     private lateinit var homeSub: TextView
@@ -91,35 +93,49 @@ setInterval(save,5000);addEventListener('pagehide',save);document.addEventListen
     private var mobileUa = ""
     private var lastBack = 0L
     private var pendingApk: File? = null
+    private var updateBusy = false
+    private var installerLaunched = false
+    private var permDialog: AlertDialog? = null
+    private var promptDialog: AlertDialog? = null
+    private var lastUpdateCheck = 0L
     private val prefs by lazy { getSharedPreferences("autonext", Context.MODE_PRIVATE) }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        actionBar?.setBackgroundDrawable(ColorDrawable(Color.parseColor("#1E1E1E")))
-        actionBar?.title = "AutoNext"
-
-        root = FrameLayout(this)
+        root = FrameLayout(this).apply { setBackgroundColor(Color.parseColor("#1E1E1E")) }
         web = WebView(this)
         bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             visibility = View.GONE
         }
-        root.addView(web, FrameLayout.LayoutParams(MATCH, MATCH))
-        root.addView(bar, FrameLayout.LayoutParams(MATCH, dp(4), Gravity.TOP))
         home = buildHome()
-        root.addView(home, FrameLayout.LayoutParams(MATCH, MATCH))
+        val content = FrameLayout(this).apply {
+            addView(web, FrameLayout.LayoutParams(MATCH, MATCH))
+            addView(bar, FrameLayout.LayoutParams(MATCH, dp(4), Gravity.TOP))
+            addView(home, FrameLayout.LayoutParams(MATCH, MATCH))
+        }
+        topBar = buildTopBar()
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(topBar, LinearLayout.LayoutParams(MATCH, dp(52)))
+            addView(content, LinearLayout.LayoutParams(MATCH, 0, 1f))
+        }
+        root.addView(column, FrameLayout.LayoutParams(MATCH, MATCH))
         setContentView(root)
-        // Newer Android draws apps under the system bars: keep our content above the navigation bar / keyboard.
+        // Newer Android draws apps under the status/navigation bars: keep everything inside them.
         root.setOnApplyWindowInsetsListener { v, insets ->
-            val bottom = if (Build.VERSION.SDK_INT >= 30) {
-                insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime()).bottom
+            val top: Int
+            val bottom: Int
+            if (Build.VERSION.SDK_INT >= 30) {
+                top = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()).top
+                bottom = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime()).bottom
             } else {
-                @Suppress("DEPRECATION")
-                insets.systemWindowInsetBottom
+                top = insets.systemWindowInsetTop
+                bottom = insets.systemWindowInsetBottom
             }
-            v.setPadding(0, 0, 0, bottom)
+            v.setPadding(0, top, 0, bottom)
             insets
         }
 
@@ -190,7 +206,7 @@ setInterval(save,5000);addEventListener('pagehide',save);document.addEventListen
                 customCallback = callback
                 root.addView(view, FrameLayout.LayoutParams(MATCH, MATCH))
                 web.visibility = View.GONE
-                actionBar?.hide()
+                topBar.visibility = View.GONE
                 window.decorView.systemUiVisibility = (View.SYSTEM_UI_FLAG_FULLSCREEN
                         or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
                         or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY)
@@ -374,7 +390,7 @@ setInterval(save,5000);addEventListener('pagehide',save);document.addEventListen
         customCallback?.onCustomViewHidden()
         customCallback = null
         web.visibility = View.VISIBLE
-        actionBar?.show()
+        topBar.visibility = View.VISIBLE
         window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
     }
 
@@ -441,10 +457,15 @@ setInterval(save,5000);addEventListener('pagehide',save);document.addEventListen
         super.onResume()
         if (home.visibility != View.VISIBLE) web.onResume()
         web.resumeTimers()
-        // Back from "Install unknown apps" settings → continue the update.
+        // Back from "Install unknown apps" settings / the installer → continue the update.
         val apk = pendingApk
-        if (apk != null && apk.exists() && (Build.VERSION.SDK_INT < 26 || packageManager.canRequestPackageInstalls())) {
-            installApk(apk)
+        if (apk != null && apk.exists() && installerLaunched) {
+            installerLaunched = false
+            showInstallPrompt(apk)
+        } else if (apk != null && apk.exists()) {
+            installApk(apk)   // continues, or asks for the one-time permission again
+        } else if (!updateBusy && System.currentTimeMillis() - lastUpdateCheck > 30 * 60 * 1000) {
+            checkUpdate(manual = false)
         }
     }
 
@@ -455,16 +476,47 @@ setInterval(save,5000);addEventListener('pagehide',save);document.addEventListen
 
     // ---------- menu ----------
 
-    override fun onCreateOptionsMenu(menu: Menu): Boolean {
-        menu.add(0, 1, 0, "Reload").setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
-        menu.add(0, 2, 1, "Home")
-        menu.add(0, 3, 2, "Desktop site").setCheckable(true).setChecked(prefs.getBoolean("desktop", false))
-        menu.add(0, 4, 3, "How to use")
-        menu.add(0, 5, 4, "Check for updates")
-        menu.add(0, 6, 5, "About")
-        menu.add(0, 7, 6, "Log out")
-        menu.add(0, 8, 0, "Fit screen")
-        return true
+    private fun buildTopBar(): View {
+        fun btn(t: String, size: Float, onTap: (View) -> Unit) = TextView(this).apply {
+            text = t
+            textSize = size
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(dp(14), 0, dp(14), 0)
+            setOnClickListener { onTap(it) }
+        }
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#1E1E1E"))
+            setPadding(dp(8), 0, dp(0), 0)
+            addView(TextView(this@MainActivity).apply {
+                text = "AutoNext"
+                textSize = 20f
+                setTextColor(Color.WHITE)
+                setTypeface(typeface, Typeface.BOLD)
+                setPadding(dp(8), 0, 0, 0)
+            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(btn("RELOAD", 13f) { if (home.visibility == View.VISIBLE) openSite() else web.reload() },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, MATCH))
+            addView(btn("⋮", 24f) { showMenu(it) },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, MATCH))
+        }
+    }
+
+    private fun showMenu(anchor: View) {
+        val pm = PopupMenu(this, anchor)
+        val m = pm.menu
+        m.add(0, 2, 0, "Home")
+        m.add(0, 8, 1, "Fit screen")
+        m.add(0, 3, 2, "Desktop site").setCheckable(true).setChecked(prefs.getBoolean("desktop", false))
+        m.add(0, 4, 3, "How to use")
+        m.add(0, 5, 4, "Check for updates")
+        m.add(0, 6, 5, "About")
+        m.add(0, 7, 6, "Log out")
+        pm.setOnMenuItemClickListener { onOptionsItemSelected(it) }
+        pm.show()
     }
 
     override fun onOptionsItemSelected(item: MenuItem): Boolean {
@@ -550,6 +602,7 @@ setInterval(save,5000);addEventListener('pagehide',save);document.addEventListen
         Regex("(\\d+)\\s*$").find(v)?.groupValues?.get(1)?.toIntOrNull() ?: 0
 
     private fun checkUpdate(manual: Boolean) = thread {
+        lastUpdateCheck = System.currentTimeMillis()
         try {
             val c = URL("https://api.github.com/repos/$REPO/releases/latest").openConnection() as HttpURLConnection
             c.connectTimeout = 8000
@@ -577,11 +630,15 @@ setInterval(save,5000);addEventListener('pagehide',save);document.addEventListen
             runOnUiThread {
                 if (isFinishing) return@runOnUiThread
                 if (newer && apkUrl.isNotEmpty()) {
+                    if (updateBusy) return@runOnUiThread
+                    updateBusy = true
+                    // Mandatory: no "Later" button, the app can't be used until it is updated.
                     AlertDialog.Builder(this)
-                        .setTitle("Update available")
-                        .setMessage("AutoNext $tag is ready.\n\n$notes")
+                        .setTitle("Update required")
+                        .setMessage("A new version of AutoNext ($tag) is available. Please update to continue.\n\n$notes")
+                        .setCancelable(false)
                         .setPositiveButton("Update now") { _, _ -> startUpdate(apkUrl, tag) }
-                        .setNegativeButton("Later", null)
+                        .setNegativeButton("Exit") { _, _ -> finish() }
                         .show()
                 } else if (manual) {
                     toast("You have the latest version (${myVersion()})")
@@ -661,8 +718,9 @@ setInterval(save,5000);addEventListener('pagehide',save);document.addEventListen
                     AlertDialog.Builder(this)
                         .setTitle("Update failed")
                         .setMessage("${e.message}\n\nCheck your internet and try again.")
+                        .setCancelable(false)
                         .setPositiveButton("Retry") { _, _ -> startUpdate(url, tag) }
-                        .setNegativeButton("Later", null)
+                        .setNegativeButton("Exit") { _, _ -> finish() }
                         .show()
                 }
             }
@@ -671,8 +729,10 @@ setInterval(save,5000);addEventListener('pagehide',save);document.addEventListen
 
     /** Opens Android's installer. The first time, Android asks to allow installs from AutoNext. */
     private fun installApk(f: File) {
+        permDialog?.dismiss()
+        promptDialog?.dismiss()
         if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
-            AlertDialog.Builder(this)
+            permDialog = AlertDialog.Builder(this)
                 .setTitle("One-time permission")
                 .setMessage("Turn on \"Allow from this source\" for AutoNext, then come back. The update will continue by itself.")
                 .setPositiveButton("Open settings") { _, _ ->
@@ -682,11 +742,13 @@ setInterval(save,5000);addEventListener('pagehide',save);document.addEventListen
                         toast("Open Settings → Apps → AutoNext → Install unknown apps")
                     }
                 }
-                .setNegativeButton("Later", null)
+                .setCancelable(false)
+                .setNegativeButton("Exit") { _, _ -> finish() }
                 .show()
             return
         }
-        pendingApk = null
+        pendingApk = f   // if the person backs out of the installer, ask again on return
+        installerLaunched = true
         try {
             val uri = FileProvider.getUriForFile(this, "$packageName.updates", f)
             startActivity(
@@ -697,6 +759,18 @@ setInterval(save,5000);addEventListener('pagehide',save);document.addEventListen
         } catch (e: Exception) {
             toast("Couldn't open the installer: ${e.message}")
         }
+    }
+
+    /** Shown when the person comes back from the installer without installing. */
+    private fun showInstallPrompt(f: File) {
+        promptDialog?.dismiss()
+        promptDialog = AlertDialog.Builder(this)
+            .setTitle("Finish updating")
+            .setMessage("The update is downloaded. Tap Install to finish updating AutoNext.")
+            .setCancelable(false)
+            .setPositiveButton("Install") { _, _ -> installApk(f) }
+            .setNegativeButton("Exit") { _, _ -> finish() }
+            .show()
     }
 
     // ---------- helpers ----------
@@ -734,4 +808,3 @@ setInterval(save,5000);addEventListener('pagehide',save);document.addEventListen
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 }
-

@@ -5,7 +5,7 @@
   const IS_TOP = window === window.top;
   const DELAY_MS = 2500;          // wait after video ends before clicking Next
   const ARM_MS = 20000;           // after clicking Next, try to auto-play new video for this long
-  const VER = 'v4';
+  const VER = 'v5';
   const K_ON = 'spAutoNext.on';
   const ls = {
     get: (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } },
@@ -159,6 +159,23 @@
     });
   }
 
+  // Auto-fit: make the page lay itself out at the phone's own width, whatever the screen size.
+  function ensureViewport() {
+    if (!IS_TOP || !document.head) return;
+    const want = 'width=device-width, initial-scale=1';
+    let m = document.querySelector('meta[name=viewport]');
+    if (!m) {
+      m = document.createElement('meta');
+      m.name = 'viewport';
+      m.content = want;
+      document.head.appendChild(m);
+    } else if (!/width\s*=\s*device-width/i.test(m.content)) {
+      m.content = want;
+    }
+  }
+  try { new MutationObserver(ensureViewport).observe(document.documentElement, { childList: true }); } catch (e) {}
+  ensureViewport();
+
   function buildPanel() {
     if (!IS_TOP || !document.body || panel) return;
     panel = document.createElement('div');
@@ -192,6 +209,5 @@
     }
   });
 
-  setInterval(() => { buildPanel(); scan(); }, 1000);
+  setInterval(() => { ensureViewport(); buildPanel(); scan(); }, 1000);
 })();
-
