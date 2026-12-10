@@ -21,6 +21,7 @@ import android.view.Menu
 import android.view.MenuItem
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.URLUtil
@@ -35,6 +36,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import android.window.OnBackInvokedDispatcher
@@ -109,6 +111,17 @@ setInterval(save,5000);addEventListener('pagehide',save);document.addEventListen
         home = buildHome()
         root.addView(home, FrameLayout.LayoutParams(MATCH, MATCH))
         setContentView(root)
+        // Newer Android draws apps under the system bars: keep our content above the navigation bar / keyboard.
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            val bottom = if (Build.VERSION.SDK_INT >= 30) {
+                insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime()).bottom
+            } else {
+                @Suppress("DEPRECATION")
+                insets.systemWindowInsetBottom
+            }
+            v.setPadding(0, 0, 0, bottom)
+            insets
+        }
 
         with(web.settings) {
             javaScriptEnabled = true
@@ -305,7 +318,12 @@ setInterval(save,5000);addEventListener('pagehide',save);document.addEventListen
         })
         col.addView(View(this), LinearLayout.LayoutParams(1, 0, 1f))
         col.addView(label("Made by Shivam Kumar\nSurat People's Co-operative Bank", 12f, "#8A8A8A"))
-        return col
+        // Scrolls on small screens / large font sizes; still fills the screen on big ones.
+        return ScrollView(this).apply {
+            isFillViewport = true
+            setBackgroundColor(Color.parseColor("#121212"))
+            addView(col, ViewGroup.LayoutParams(MATCH, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
     }
 
     private fun showHome() {
@@ -445,6 +463,7 @@ setInterval(save,5000);addEventListener('pagehide',save);document.addEventListen
         menu.add(0, 5, 4, "Check for updates")
         menu.add(0, 6, 5, "About")
         menu.add(0, 7, 6, "Log out")
+        menu.add(0, 8, 0, "Fit screen")
         return true
     }
 
@@ -463,9 +482,24 @@ setInterval(save,5000);addEventListener('pagehide',save);document.addEventListen
             5 -> checkUpdate(manual = true)
             6 -> showAbout()
             7 -> logOut()
+            8 -> fitScreen()
             else -> return super.onOptionsItemSelected(item)
         }
         return true
+    }
+
+    /** Resets zoom and forces the page to the phone's width, then scrolls to the top. */
+    private fun fitScreen() {
+        var n = 0
+        while (n < 8 && web.zoomOut()) n++
+        web.evaluateJavascript(
+            "(function(){var m=document.querySelector('meta[name=viewport]');" +
+            "if(!m){m=document.createElement('meta');m.name='viewport';document.head.appendChild(m);}" +
+            "m.content='width=device-width, initial-scale=1';" +
+            "window.scrollTo(0,0);document.documentElement.scrollTop=0;document.body&&(document.body.scrollTop=0);})()",
+            null
+        )
+        toast("Fitted to screen")
     }
 
     private fun showHelp() {
@@ -475,7 +509,7 @@ setInterval(save,5000);addEventListener('pagehide',save);document.addEventListen
                 "1. Tap Mission Saksham, log in once and open a module.\n\n" +
                 "2. Play the video. When it ends, AutoNext taps the Next arrow by itself and the next video starts.\n\n" +
                 "3. A question or test on screen? AutoNext waits. Answer it, then it carries on.\n\n" +
-                "4. The label at the bottom-left shows \"AutoNext ON\" when it is working. Tap it to turn it off/on.\n\n" +
+                "4. The label near the top of the screen shows \"AutoNext ON\" when it is working. Tap it to turn it off/on.\n\n" +
                 "You stay logged in even after closing AutoNext (Menu → Log out to sign out).\n\n" +
                 "Keep AutoNext open on screen while videos play. The screen stays on by itself and won't lock."
             )
@@ -700,3 +734,4 @@ setInterval(save,5000);addEventListener('pagehide',save);document.addEventListen
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 }
+
