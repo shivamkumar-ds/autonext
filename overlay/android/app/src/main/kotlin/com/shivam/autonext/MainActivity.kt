@@ -1,0 +1,587 @@
+package com.shivam.autonext
+
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.AlertDialog
+import android.app.DownloadManager
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.ColorDrawable
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.view.Gravity
+import android.view.Menu
+import android.view.MenuItem
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.webkit.CookieManager
+import android.webkit.URLUtil
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebStorage
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
+import android.widget.Toast
+import android.window.OnBackInvokedDispatcher
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import kotlin.concurrent.thread
+
+/**
+ * AutoNext: opens Sahakar Paathshaala in a WebView and injects autonext.js into every page and frame.
+ * The script clicks the Next arrow after a video has fully ended, and waits while a question is on screen.
+ */
+class MainActivity : Activity() {
+
+    companion object {
+        const val HOME = "https://sahakarpaathshaala.nucfdc.in/login"
+        const val REPO = "shivamkumar-ds/autonext"
+        // Fixes to the script reach every phone on next launch, no reinstall needed.
+        const val SCRIPT_URL = "https://raw.githubusercontent.com/$REPO/main/overlay/android/app/src/main/assets/autonext.js"
+        const val DESKTOP_UA =
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        const val FILE_PICK = 41
+        const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
+        const val SITE = "https://sahakarpaathshaala.nucfdc.in"
+        const val KEEP_LOGIN_SECONDS = 60 * 60 * 24 * 60 // 60 days
+
+        /** Copies the site's sessionStorage into localStorage, so a login kept there survives closing the app. */
+        const val KEEP_SESSION_JS = """(function(){try{
+if(location.hostname.indexOf('nucfdc.in')<0)return;
+var K='__crowSession';
+if(sessionStorage.length===0){var b=localStorage.getItem(K);if(b){var o=JSON.parse(b);for(var k in o)sessionStorage.setItem(k,o[k]);}}
+var save=function(){try{var o={};for(var i=0;i<sessionStorage.length;i++){var k=sessionStorage.key(i);o[k]=sessionStorage.getItem(k);}localStorage.setItem(K,JSON.stringify(o));}catch(e){}};
+setInterval(save,5000);addEventListener('pagehide',save);document.addEventListener('visibilitychange',save);
+}catch(e){}})();"""
+    }
+
+    private lateinit var root: FrameLayout
+    private lateinit var web: WebView
+    private lateinit var bar: ProgressBar
+    private lateinit var home: View
+    private lateinit var homeStatus: TextView
+    private lateinit var homeSub: TextView
+    private var customView: View? = null
+    private var customCallback: WebChromeClient.CustomViewCallback? = null
+    private var fileCallback: ValueCallback<Array<Uri>>? = null
+    private var script = ""
+    private var docStartScripts = false
+    private var mobileUa = ""
+    private var lastBack = 0L
+    private val prefs by lazy { getSharedPreferences("autonext", Context.MODE_PRIVATE) }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        actionBar?.setBackgroundDrawable(ColorDrawable(Color.parseColor("#1E1E1E")))
+        actionBar?.title = "AutoNext"
+
+        root = FrameLayout(this)
+        web = WebView(this)
+        bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            visibility = View.GONE
+        }
+        root.addView(web, FrameLayout.LayoutParams(MATCH, MATCH))
+        root.addView(bar, FrameLayout.LayoutParams(MATCH, dp(4), Gravity.TOP))
+        home = buildHome()
+        root.addView(home, FrameLayout.LayoutParams(MATCH, MATCH))
+        setContentView(root)
+
+        with(web.settings) {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            mediaPlaybackRequiresUserGesture = false
+            loadWithOverviewMode = true
+            useWideViewPort = true
+            builtInZoomControls = true
+            displayZoomControls = false
+            javaScriptCanOpenWindowsAutomatically = true
+            setSupportMultipleWindows(false)
+            allowFileAccess = false
+            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+        }
+        mobileUa = web.settings.userAgentString ?: ""
+        if (prefs.getBoolean("desktop", false)) web.settings.userAgentString = DESKTOP_UA
+
+        CookieManager.getInstance().setAcceptCookie(true)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
+
+        restoreLogin()
+
+        script = loadScript()
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            // Runs before the site's own code, so the saved login is back in place in time.
+            WebViewCompat.addDocumentStartJavaScript(web, KEEP_SESSION_JS, setOf(SITE))
+            // Main page + every iframe (YouTube/Vimeo players included).
+            WebViewCompat.addDocumentStartJavaScript(web, script, setOf("*"))
+            docStartScripts = true
+        }
+
+        web.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                val scheme = request.url.scheme ?: return false
+                if (scheme == "http" || scheme == "https") return false
+                openExternal(request.url)
+                return true
+            }
+
+            override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                bar.visibility = View.VISIBLE
+            }
+
+            override fun onPageFinished(view: WebView, url: String?) {
+                bar.visibility = View.GONE
+                if (!docStartScripts) view.evaluateJavascript(script, null) // old WebView: main page only
+                saveLogin()
+                if (url != null && url.contains("nucfdc.in") && !url.contains("login", ignoreCase = true)) {
+                    prefs.edit().putString("lastUrl", url).apply()
+                }
+            }
+        }
+
+        web.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView, newProgress: Int) {
+                bar.progress = newProgress
+                bar.visibility = if (newProgress < 100) View.VISIBLE else View.GONE
+            }
+
+            override fun onShowCustomView(view: View, callback: CustomViewCallback) {
+                if (customView != null) {
+                    callback.onCustomViewHidden()
+                    return
+                }
+                customView = view
+                customCallback = callback
+                root.addView(view, FrameLayout.LayoutParams(MATCH, MATCH))
+                web.visibility = View.GONE
+                actionBar?.hide()
+                window.decorView.systemUiVisibility = (View.SYSTEM_UI_FLAG_FULLSCREEN
+                        or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY)
+            }
+
+            override fun onHideCustomView() {
+                exitFullscreen()
+            }
+
+            override fun onShowFileChooser(
+                webView: WebView,
+                filePathCallback: ValueCallback<Array<Uri>>,
+                fileChooserParams: FileChooserParams
+            ): Boolean {
+                fileCallback?.onReceiveValue(null)
+                fileCallback = filePathCallback
+                return try {
+                    startActivityForResult(fileChooserParams.createIntent(), FILE_PICK)
+                    true
+                } catch (e: Exception) {
+                    fileCallback = null
+                    false
+                }
+            }
+        }
+
+        web.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+            download(url, userAgent, contentDisposition, mimeType)
+        }
+
+        if (Build.VERSION.SDK_INT >= 33) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT) {
+                handleBack()
+            }
+        }
+
+        showHome()
+
+        refreshScript()
+        checkUpdate(manual = false)
+        if (!prefs.getBoolean("helpShown", false)) {
+            prefs.edit().putBoolean("helpShown", true).apply()
+            showHelp()
+        }
+    }
+
+    // ---------- script ----------
+
+    private fun loadScript(): String {
+        val cached = prefs.getString("script", null)
+        if (cached != null && prefs.getString("scriptApp", "") == myVersion() && cached.contains("__spAutoNext")) {
+            return cached
+        }
+        return assets.open("autonext.js").bufferedReader().use { it.readText() }
+    }
+
+    /** Downloads the latest script for the next launch. */
+    private fun refreshScript() = thread {
+        try {
+            val c = URL(SCRIPT_URL).openConnection() as HttpURLConnection
+            c.connectTimeout = 8000
+            c.readTimeout = 8000
+            c.useCaches = false
+            if (c.responseCode == 200) {
+                val s = c.inputStream.bufferedReader().use { it.readText() }
+                if (s.contains("__spAutoNext") && s.length < 300_000) {
+                    prefs.edit().putString("script", s).putString("scriptApp", myVersion()).apply()
+                }
+            }
+            c.disconnect()
+        } catch (_: Exception) {
+        }
+    }
+
+    // ---------- home screen ----------
+
+    private fun label(s: String, size: Float, color: String, bold: Boolean = false): TextView =
+        TextView(this).apply {
+            text = s
+            textSize = size
+            setTextColor(Color.parseColor(color))
+            gravity = Gravity.CENTER_HORIZONTAL
+            if (bold) setTypeface(typeface, Typeface.BOLD)
+        }
+
+    private fun buildHome(): View {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(24), dp(40), dp(24), dp(24))
+            setBackgroundColor(Color.parseColor("#121212"))
+            isClickable = true // don't let taps reach the page behind
+        }
+        col.addView(ImageView(this).apply { setImageResource(R.mipmap.ic_launcher) },
+            LinearLayout.LayoutParams(dp(96), dp(96)))
+        col.addView(label("AutoNext", 28f, "#FFFFFF", bold = true).apply { setPadding(0, dp(12), 0, dp(4)) })
+        col.addView(label("Training videos play one after another, by themselves", 14f, "#B0B0B0"))
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(20), dp(20), dp(20))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(18).toFloat()
+                setColor(Color.parseColor("#FFB74D"))
+            }
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { openSite() }
+        }
+        card.addView(label("📚  Mission Saksham", 21f, "#1A1A1A", bold = true).apply { gravity = Gravity.START })
+        homeSub = label("", 14f, "#4A3410").apply {
+            gravity = Gravity.START
+            setPadding(0, dp(4), 0, 0)
+        }
+        card.addView(homeSub)
+        col.addView(card, LinearLayout.LayoutParams(MATCH, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(36)
+        })
+
+        homeStatus = label("", 13f, "#81C784").apply { setPadding(0, dp(14), 0, 0) }
+        col.addView(homeStatus)
+        col.addView(label("How it works", 14f, "#FFB74D").apply {
+            setPadding(dp(12), dp(22), dp(12), dp(8))
+            setOnClickListener { showHelp() }
+        })
+        col.addView(View(this), LinearLayout.LayoutParams(1, 0, 1f))
+        col.addView(label("Made by Shivam Kumar\nSurat People's Co-operative Bank", 12f, "#8A8A8A"))
+        return col
+    }
+
+    private fun showHome() {
+        exitFullscreen()
+        web.evaluateJavascript("document.querySelectorAll('video').forEach(function(v){v.pause()})", null)
+        web.onPause()
+        home.visibility = View.VISIBLE
+        bar.visibility = View.GONE
+        val loggedIn = prefs.getString("lastUrl", null) != null
+        homeSub.text = if (loggedIn) "Tap to continue where you left off" else "Sahakar Paathshaala · tap to open"
+        homeStatus.text = if (loggedIn) "✓ You're logged in on this phone" else "Log in once, AutoNext will remember it"
+        homeStatus.setTextColor(Color.parseColor(if (loggedIn) "#81C784" else "#B0B0B0"))
+    }
+
+    private fun openSite() {
+        home.visibility = View.GONE
+        web.onResume()
+        val cur = web.url
+        if (cur.isNullOrBlank() || cur == "about:blank") {
+            web.loadUrl(prefs.getString("lastUrl", null) ?: HOME)
+        }
+    }
+
+    // ---------- navigation ----------
+
+    private fun handleBack() {
+        when {
+            customView != null -> exitFullscreen()
+            home.visibility != View.VISIBLE && web.canGoBack() -> web.goBack()
+            home.visibility != View.VISIBLE -> showHome()
+            System.currentTimeMillis() - lastBack < 2000 -> finish()
+            else -> {
+                lastBack = System.currentTimeMillis()
+                toast("Press back again to exit")
+            }
+        }
+    }
+
+    @Deprecated("Used below Android 13")
+    override fun onBackPressed() {
+        handleBack()
+    }
+
+    private fun exitFullscreen() {
+        val v = customView ?: return
+        root.removeView(v)
+        customView = null
+        customCallback?.onCustomViewHidden()
+        customCallback = null
+        web.visibility = View.VISIBLE
+        actionBar?.show()
+        window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
+    }
+
+    @Deprecated("File chooser result")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == FILE_PICK) {
+            fileCallback?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data))
+            fileCallback = null
+            return
+        }
+        super.onActivityResult(requestCode, resultCode, data)
+    }
+
+    // ---------- stay logged in ----------
+
+    /** Saves the site's cookies (session cookies too) so the login survives closing the app. */
+    private fun saveLogin() {
+        val cm = CookieManager.getInstance()
+        cm.flush()
+        val c = cm.getCookie(SITE)
+        if (c.isNullOrBlank()) prefs.edit().remove("cookies").apply()
+        else prefs.edit().putString("cookies", c).apply()
+    }
+
+    /** Puts saved cookies back after the app was closed (only those the WebView lost). */
+    private fun restoreLogin() {
+        val saved = prefs.getString("cookies", null) ?: return
+        val cm = CookieManager.getInstance()
+        val have = (cm.getCookie(SITE) ?: "").split(";").map { it.trim().substringBefore("=") }.toSet()
+        for (pair in saved.split(";")) {
+            val p = pair.trim()
+            val name = p.substringBefore("=")
+            if (p.isEmpty() || name.isEmpty() || name in have) continue
+            cm.setCookie(SITE, "$p; Max-Age=$KEEP_LOGIN_SECONDS; Path=/; Secure")
+        }
+        cm.flush()
+    }
+
+    private fun logOut() {
+        AlertDialog.Builder(this)
+            .setTitle("Log out?")
+            .setMessage("AutoNext will forget your Sahakar Paathshaala login on this phone.")
+            .setPositiveButton("Log out") { _, _ ->
+                prefs.edit().remove("cookies").remove("lastUrl").apply()
+                CookieManager.getInstance().removeAllCookies(null)
+                CookieManager.getInstance().flush()
+                WebStorage.getInstance().deleteAllData()
+                web.clearCache(true)
+                web.loadUrl("about:blank")
+                web.clearHistory()
+                showHome()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    override fun onPause() {
+        saveLogin()
+        super.onPause()
+    }
+
+    // Keep the video running even if a notification pulls focus; only resume here.
+    override fun onResume() {
+        super.onResume()
+        if (home.visibility != View.VISIBLE) web.onResume()
+        web.resumeTimers()
+    }
+
+    override fun onDestroy() {
+        web.destroy()
+        super.onDestroy()
+    }
+
+    // ---------- menu ----------
+
+    override fun onCreateOptionsMenu(menu: Menu): Boolean {
+        menu.add(0, 1, 0, "Reload").setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+        menu.add(0, 2, 1, "Home")
+        menu.add(0, 3, 2, "Desktop site").setCheckable(true).setChecked(prefs.getBoolean("desktop", false))
+        menu.add(0, 4, 3, "How to use")
+        menu.add(0, 5, 4, "Check for updates")
+        menu.add(0, 6, 5, "About")
+        menu.add(0, 7, 6, "Log out")
+        return true
+    }
+
+    override fun onOptionsItemSelected(item: MenuItem): Boolean {
+        when (item.itemId) {
+            1 -> if (home.visibility == View.VISIBLE) openSite() else web.reload()
+            2 -> showHome()
+            3 -> {
+                val desktop = !prefs.getBoolean("desktop", false)
+                prefs.edit().putBoolean("desktop", desktop).apply()
+                item.isChecked = desktop
+                web.settings.userAgentString = if (desktop) DESKTOP_UA else mobileUa
+                web.reload()
+            }
+            4 -> showHelp()
+            5 -> checkUpdate(manual = true)
+            6 -> showAbout()
+            7 -> logOut()
+            else -> return super.onOptionsItemSelected(item)
+        }
+        return true
+    }
+
+    private fun showHelp() {
+        AlertDialog.Builder(this)
+            .setTitle("How AutoNext works")
+            .setMessage(
+                "1. Tap Mission Saksham, log in once and open a module.\n\n" +
+                "2. Play the video. When it ends, AutoNext taps the Next arrow by itself and the next video starts.\n\n" +
+                "3. A question or test on screen? AutoNext waits. Answer it, then it carries on.\n\n" +
+                "4. Green pill at the bottom-left: tap it to turn AutoNext on/off.\n\n" +
+                "5. \"Next button not found\"? Tap ⚙ Teach, then tap the Next arrow once. AutoNext remembers it.\n\n" +
+                "You stay logged in even after closing AutoNext (Menu → Log out to sign out).\n\n" +
+                "Keep AutoNext open on screen while videos play. The screen stays on by itself and won't lock."
+            )
+            .setPositiveButton("Got it", null)
+            .show()
+    }
+
+    private fun showAbout() {
+        val pad = dp(20)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(pad, pad, pad, 0)
+        }
+        box.addView(ImageView(this).apply {
+            setImageResource(R.drawable.maker)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+        }, LinearLayout.LayoutParams(dp(88), dp(88)))
+        box.addView(TextView(this).apply {
+            text = "AutoNext ${myVersion()}\nAuto Next for Sahakar Paathshaala\n\n" +
+                "Made by Shivam Kumar\nSurat People's Co-operative Bank"
+            gravity = Gravity.CENTER
+            textSize = 15f
+            setPadding(0, dp(12), 0, 0)
+        })
+        AlertDialog.Builder(this).setView(box).setPositiveButton("OK", null).show()
+    }
+
+    // ---------- updates ----------
+
+    private fun myVersion(): String = try {
+        packageManager.getPackageInfo(packageName, 0).versionName ?: "0"
+    } catch (e: Exception) {
+        "0"
+    }
+
+    private fun buildOf(v: String): Int =
+        Regex("(\\d+)\\s*$").find(v)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+
+    private fun checkUpdate(manual: Boolean) = thread {
+        try {
+            val c = URL("https://api.github.com/repos/$REPO/releases/latest").openConnection() as HttpURLConnection
+            c.connectTimeout = 8000
+            c.readTimeout = 8000
+            c.setRequestProperty("Accept", "application/vnd.github+json")
+            c.setRequestProperty("User-Agent", "AutoNext")
+            if (c.responseCode != 200) throw Exception("GitHub said ${c.responseCode}")
+            val j = JSONObject(c.inputStream.bufferedReader().use { it.readText() })
+            c.disconnect()
+            val tag = j.optString("tag_name").removePrefix("v")
+            var found = ""
+            val list = j.optJSONArray("assets")
+            if (list != null) {
+                for (i in 0 until list.length()) {
+                    val a = list.getJSONObject(i)
+                    if (a.optString("name").endsWith(".apk")) {
+                        found = a.optString("browser_download_url")
+                        break
+                    }
+                }
+            }
+            val apkUrl = found
+            val notes = j.optString("body")
+            val newer = buildOf(tag) > buildOf(myVersion())
+            runOnUiThread {
+                if (isFinishing) return@runOnUiThread
+                if (newer && apkUrl.isNotEmpty()) {
+                    AlertDialog.Builder(this)
+                        .setTitle("Update available")
+                        .setMessage("AutoNext $tag is ready.\n\n$notes\n\nTap Download, then open the file to install.")
+                        .setPositiveButton("Download") { _, _ -> openExternal(Uri.parse(apkUrl)) }
+                        .setNegativeButton("Later", null)
+                        .show()
+                } else if (manual) {
+                    toast("You have the latest version (${myVersion()})")
+                }
+            }
+        } catch (e: Exception) {
+            if (manual) runOnUiThread { toast("Couldn't check for updates: ${e.message}") }
+        }
+    }
+
+    // ---------- helpers ----------
+
+    private fun download(url: String, ua: String?, disposition: String?, mime: String?) {
+        if (url.startsWith("blob:") || url.startsWith("data:")) {
+            toast("This file can't be saved from the app")
+            return
+        }
+        try {
+            val name = URLUtil.guessFileName(url, disposition, mime)
+            val req = DownloadManager.Request(Uri.parse(url))
+                .setTitle(name)
+                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
+            if (mime != null) req.setMimeType(mime)
+            CookieManager.getInstance().getCookie(url)?.let { req.addRequestHeader("Cookie", it) }
+            if (ua != null) req.addRequestHeader("User-Agent", ua)
+            (getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager).enqueue(req)
+            toast("Downloading $name to Downloads…")
+        } catch (e: Exception) {
+            openExternal(Uri.parse(url))
+        }
+    }
+
+    private fun openExternal(uri: Uri) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, uri))
+        } catch (e: Exception) {
+            toast("No app can open this link")
+        }
+    }
+
+    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+}
