@@ -22,8 +22,11 @@
     const s = getComputedStyle(el);
     return s.visibility !== 'hidden' && s.display !== 'none' && parseFloat(s.opacity) > 0.05;
   };
-  const isDisabled = (el) =>
-    el.disabled || el.getAttribute('aria-disabled') === 'true' || /disabled/i.test(el.className && el.className.toString());
+  const isDisabled = (el) => {
+    if (el.disabled || el.getAttribute('aria-disabled') === 'true') return true;
+    const cl = el.classList;
+    return !!cl && (cl.contains('disabled') || cl.contains('is-disabled') || cl.contains('btn-disabled'));
+  };
 
 
   const GOOD = /\bnext\b|next-|-next|_next|next_|chevron.?right|arrow.?right|arrow_forward|angle.?right|navigate_next|keyboard_arrow_right|caret.?right|right.?arrow/;
@@ -42,10 +45,12 @@
       if (!visible(el) || isDisabled(el)) return;
       const sig = ((el.getAttribute('aria-label') || '') + ' ' + (el.title || '') + ' ' + (el.alt || '') + ' ' +
         (el.id || '') + ' ' + (el.textContent || '').slice(0, 40) + ' ' + el.outerHTML.slice(0, 350)).toLowerCase();
-      if (BAD.test(sig)) return;
-      let score = 0;
       const txt = (el.textContent || '').trim();
-      if (GOOD.test(sig) || ARROWS.test(txt)) score += 10; else if (WEAK.test(sig)) score += 4; else return;
+      const exact = /^next\b[\s›»→>]*$/i.test(txt) && txt.length <= 12;
+      if (!exact && BAD.test(sig)) return;
+      let score = 0;
+      if (exact) score += 20;
+      else if (GOOD.test(sig) || ARROWS.test(txt)) score += 10; else if (WEAK.test(sig)) score += 4; else return;
       if (vr && r.top >= vr.bottom - 30) score += 2;
       if (r.left > vw * 0.5) score += 2;
       if (/button|a/.test(el.tagName.toLowerCase()) || el.getAttribute('role') === 'button') score += 1;
@@ -78,8 +83,9 @@
     const el = findNext(document);
     if (el) {
       armedUntil = Date.now() + ARM_MS;
-      el.scrollIntoView({ block: 'nearest' });
-      el.click();
+      const target = el.closest('button,a,[role=button]') || el;
+      target.scrollIntoView({ block: 'nearest' });
+      target.click();
       status('AutoNext ON ✓');
       return;
     }
@@ -119,7 +125,7 @@
   function buildPanel() {
     if (!IS_TOP || !document.body || panel) return;
     panel = document.createElement('div');
-    panel.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:2147483647;display:flex;gap:6px;align-items:center;padding:6px 10px;border-radius:20px;color:#fff;font:13px/1.2 system-ui,sans-serif;box-shadow:0 2px 8px #0006;cursor:pointer;user-select:none';
+    panel.style.cssText = 'position:fixed;left:50%;top:18%;transform:translateX(-50%);z-index:2147483647;display:flex;align-items:center;padding:3px 10px;border-radius:14px;color:#fff;font:11px/1.2 system-ui,sans-serif;box-shadow:0 1px 4px #0005;cursor:pointer;user-select:none;opacity:.85;white-space:nowrap';
     label = document.createElement('span');
     panel.append(label);
     document.body.appendChild(panel);
@@ -137,3 +143,4 @@
 
   setInterval(() => { buildPanel(); scan(); }, 1000);
 })();
+
