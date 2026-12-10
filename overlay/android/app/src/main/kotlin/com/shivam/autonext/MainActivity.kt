@@ -466,8 +466,7 @@ setInterval(save,5000);addEventListener('pagehide',save);document.addEventListen
                 "1. Tap Mission Saksham, log in once and open a module.\n\n" +
                 "2. Play the video. When it ends, AutoNext taps the Next arrow by itself and the next video starts.\n\n" +
                 "3. A question or test on screen? AutoNext waits. Answer it, then it carries on.\n\n" +
-                "4. Green pill at the bottom-left: tap it to turn AutoNext on/off.\n\n" +
-                "5. \"Next button not found\"? Tap ⚙ Teach, then tap the Next arrow once. AutoNext remembers it.\n\n" +
+                "4. The label at the bottom-left shows \"AutoNext ON\" when it is working. Tap it to turn it off/on.\n\n" +
                 "You stay logged in even after closing AutoNext (Menu → Log out to sign out).\n\n" +
                 "Keep AutoNext open on screen while videos play. The screen stays on by itself and won't lock."
             )
