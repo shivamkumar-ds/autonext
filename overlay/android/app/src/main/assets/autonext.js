@@ -5,7 +5,7 @@
   const IS_TOP = window === window.top;
   const DELAY_MS = 2500;          // wait after video ends before clicking Next
   const ARM_MS = 20000;           // after clicking Next, try to auto-play new video for this long
-  const VER = 'v5';
+  const VER = 'v5.1';
   const K_ON = 'spAutoNext.on';
   const ls = {
     get: (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } },
@@ -176,6 +176,30 @@
   try { new MutationObserver(ensureViewport).observe(document.documentElement, { childList: true }); } catch (e) {}
   ensureViewport();
 
+  // Hide the player's hint boxes such as "Pause (Ctrl+Alt+P)". Only the hint text box is hidden, never a button.
+  const HINT = /ctrl\s*\+\s*alt\s*\+/i;
+  const CLICKABLE = 'button,a,input,select,textarea,[role=button],[onclick]';
+  function hideHints() {
+    hintQueued = false;
+    if (!document.body) return;
+    const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null, false);
+    let n;
+    while ((n = w.nextNode())) {
+      if (!HINT.test(n.nodeValue)) continue;
+      let el = n.parentElement;
+      if (!el || el.closest(CLICKABLE)) continue;           // text inside a button: leave it alone
+      const txt = el.textContent.trim();
+      while (el.parentElement && el.parentElement !== document.body && el.parentElement.textContent.trim() === txt &&
+             !el.parentElement.matches(CLICKABLE) && !el.parentElement.querySelector(CLICKABLE)) el = el.parentElement;
+      if (el.style.getPropertyValue('visibility') !== 'hidden') el.style.setProperty('visibility', 'hidden', 'important');
+    }
+  }
+  let hintQueued = false;
+  const queueHints = () => { if (!hintQueued) { hintQueued = true; setTimeout(hideHints, 30); } };
+  try {
+    new MutationObserver(queueHints).observe(document.documentElement, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['style', 'class'] });
+  } catch (e) {}
+
   function buildPanel() {
     if (!IS_TOP || !document.body || panel) return;
     panel = document.createElement('div');
@@ -209,5 +233,5 @@
     }
   });
 
-  setInterval(() => { ensureViewport(); buildPanel(); scan(); }, 1000);
+  setInterval(() => { ensureViewport(); buildPanel(); scan(); queueHints(); }, 1000);
 })();
