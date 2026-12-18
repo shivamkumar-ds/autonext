@@ -5,7 +5,7 @@
   const IS_TOP = window === window.top;
   const DELAY_MS = 2500;          // wait after video ends before clicking Next
   const ARM_MS = 20000;           // after clicking Next, try to auto-play new video for this long
-  const VER = 'v7';
+  const VER = 'v5';
   const K_ON = 'spAutoNext.on';
   const ls = {
     get: (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } },
@@ -27,11 +27,7 @@
     walk(doc);
     return out;
   }
-  const queryAll = (doc, sel) => {
-    const out = [];
-    roots(doc).forEach((r) => { const l = r.querySelectorAll(sel); for (let i = 0; i < l.length; i++) out.push(l[i]); });
-    return out;
-  };
+  const queryAll = (doc, sel) => roots(doc).flatMap((r) => [...r.querySelectorAll(sel)]);
 
   const visible = (el) => {
     const r = el.getBoundingClientRect();
@@ -108,18 +104,11 @@
     panel.style.background = bad ? '#8a1c1c' : (enabled ? '#1b5e20' : '#444');
   }
 
-  let armId = 0, armStart = 0, playTries = 0, lastPlayTry = 0;
-  function arm() {
-    const now = Date.now();
-    if (now - armStart > 3000) { armId++; armStart = now; playTries = 0; lastPlayTry = 0; }
-    armedUntil = now + ARM_MS;
-  }
-
   function clickEl(el) {
     const t = el.closest('button,a,[role=button]') || el;
     try { t.scrollIntoView({ block: 'nearest' }); } catch (e) {}
     t.click();
-    arm();
+    armedUntil = Date.now() + ARM_MS;
   }
   const tryHere = () => { const el = findNext(document); if (el) { clickEl(el); return true; } return false; };
   const toFrames = (msg) => queryAll(document, 'iframe,frame').forEach((f) => { try { f.contentWindow.postMessage(msg, '*'); } catch (e) {} });
@@ -161,46 +150,13 @@
     v.addEventListener('loadedmetadata', () => { v.__spFired = false; });
   }
 
-  // The player's own Play button, only while it says "Play" (never "Pause"/"Replay"), so a playing slide is never paused.
-  function findPlayButton(doc) {
-    const list = queryAll(doc, 'button,[role=button],[aria-label],[title]');
-    for (let i = 0; i < list.length; i++) {
-      const el = list[i];
-      if (panel && panel.contains(el)) continue;
-      const lab = (el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('data-tooltip') ||
-        (el.children.length === 0 ? el.textContent : '') || '').trim();
-      if (!/^play\b/i.test(lab) || /pause|replay|again|speed|rate|list|store|from|all/i.test(lab)) continue;
-      if (el.getAttribute('aria-pressed') === 'true') continue;
-      if (visible(el) && !isDisabled(el)) return el;
-    }
-    return null;
-  }
-  // True only while the new slide has not started at all: nothing playing, nothing played past 1 s, nothing ended.
-  // (So a slide that already played to the end is never replayed.)
-  const notStarted = (doc) => !timer && queryAll(doc, 'video,audio').every((m) => m.paused && !m.ended && m.currentTime < 1);
-  const hasSource = (v) => !!(v.currentSrc || v.src || v.querySelector('source'));
-
   function scan() {
-    const now = Date.now();
-    const armed = now < armedUntil && enabled && !questionOnScreen(document);
     queryAll(document, 'video').forEach((v) => {
       hook(v);
-      // Phones often load only the video's details first, so don't wait for it to be "ready"; play() loads it.
-      if (armed && v.paused && v.currentTime < 1 && !v.ended && hasSource(v) && v.__spArm !== armId) {
-        v.__spArm = armId;
-        const p = v.play();
-        if (p && p.catch) p.catch(() => {});
+      if (Date.now() < armedUntil && enabled && v.paused && v.currentTime < 1 && v.readyState >= 2 && !questionOnScreen(document)) {
+        v.play().catch(() => { if (IS_TOP) status('Press play once (browser blocked autoplay)', true); });
       }
     });
-    // Slide still paused 3 s after Next: press the player's Play button (at most twice, 4 s apart).
-    if (armed && now - armStart > 3000 && playTries < 2 && now - lastPlayTry > 4000 && notStarted(document)) {
-      const b = findPlayButton(document);
-      if (b) {
-        playTries++; lastPlayTry = now;
-        try { b.click(); } catch (e) {}
-        if (IS_TOP) status('AutoNext ON ✓ ▶');
-      }
-    }
   }
 
   // Auto-fit: make the page lay itself out at the phone's own width, whatever the screen size.
@@ -244,11 +200,11 @@
       else toFrames({ spAutoNext: 'click' });
     } else if (m === 'clicked' && IS_TOP) {
       clearTimeout(missTimer);
-      arm();
+      armedUntil = Date.now() + ARM_MS;
       toFrames({ spAutoNext: 'arm' });
       status('AutoNext ON ✓');
     } else if (m === 'arm') {
-      arm();
+      armedUntil = Date.now() + ARM_MS;
       toFrames({ spAutoNext: 'arm' });
     }
   });
