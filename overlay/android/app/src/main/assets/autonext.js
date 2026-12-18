@@ -5,7 +5,7 @@
   const IS_TOP = window === window.top;
   const DELAY_MS = 2500;          // wait after video ends before clicking Next
   const ARM_MS = 20000;           // after clicking Next, try to auto-play new video for this long
-  const VER = 'v6';
+  const VER = 'v5';
   const K_ON = 'spAutoNext.on';
   const ls = {
     get: (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } },
@@ -27,39 +27,12 @@
     walk(doc);
     return out;
   }
-  // This page plus every same-site frame inside it. Older WebViews run this script only in the main
-  // page, so the main page also looks into frames it is allowed to read (video players, Next strip).
-  function docs() {
-    const out = [document];
-    const add = (d) => {
-      let fr;
-      try { fr = d.querySelectorAll('iframe,frame'); } catch (e) { return; }
-      for (let i = 0; i < fr.length; i++) {
-        let cd = null;
-        try { cd = fr[i].contentDocument; } catch (e) {}
-        if (cd && cd.documentElement && out.indexOf(cd) < 0) { out.push(cd); add(cd); }
-      }
-    };
-    add(document);
-    return out;
-  }
-  function allRoots() {
-    const out = [];
-    docs().forEach((d) => roots(d).forEach((r) => out.push(r)));
-    return out;
-  }
-  // no Array.flatMap here: very old WebViews (Chrome < 69) do not have it
-  const queryAll = (doc, sel) => {
-    const out = [];
-    allRoots().forEach((r) => { const l = r.querySelectorAll(sel); for (let i = 0; i < l.length; i++) out.push(l[i]); });
-    return out;
-  };
+  const queryAll = (doc, sel) => roots(doc).flatMap((r) => [...r.querySelectorAll(sel)]);
 
   const visible = (el) => {
     const r = el.getBoundingClientRect();
     if (r.width < 2 || r.height < 2) return false;
-    const w = (el.ownerDocument && el.ownerDocument.defaultView) || window;
-    const s = w.getComputedStyle(el);
+    const s = getComputedStyle(el);
     return s.visibility !== 'hidden' && s.display !== 'none' && parseFloat(s.opacity) > 0.05;
   };
   const isDisabled = (el) => {
@@ -104,7 +77,7 @@
   // Fallback: any visible element whose own text is exactly "Next".
   function findByText(doc) {
     let best = null, bestPos = -1;
-    for (const r of allRoots()) {
+    for (const r of roots(doc)) {
       for (const el of r.querySelectorAll('*')) {
         if (![...el.childNodes].some((n) => n.nodeType === 3 && /^\s*next\s*$/i.test(n.nodeValue))) continue;
         const t = el.closest('button,a,[role=button],[onclick]') || el;
