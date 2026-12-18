@@ -2,12 +2,6 @@ name: Build AutoNext APK
 
 on:
   push:
-    # No new APK (and no "Update available" for everyone) when only these change.
-    # autonext.js is downloaded by the app itself every time it opens.
-    paths-ignore:
-      - 'overlay/android/app/src/main/assets/autonext.js'
-      - '.github/workflows/**'
-      - 'README.md'
   workflow_dispatch:
 
 permissions:
